@@ -454,7 +454,13 @@
         function ensureFirebaseAuth() {
             return new Promise((resolve) => {
                 if (!auth) return resolve(null);
-                if (auth.currentUser) return resolve(auth.currentUser);
+                if (auth.currentUser) {
+                    if (state.role === 'admin' && auth.currentUser.isAnonymous) {
+                        window.saveSession(null, null);
+                        showToast("Sesi Admin telah berakhir. Silakan login kembali dengan Email & Password.", "error");
+                    }
+                    return resolve(auth.currentUser);
+                }
                 let settled = false;
                 const done = (user) => {
                     if (settled) return;
@@ -464,8 +470,16 @@
                 const unsub = onAuthStateChanged(auth, (user) => {
                     unsub();
                     if (user) {
+                        if (state.role === 'admin' && user.isAnonymous) {
+                            window.saveSession(null, null);
+                            showToast("Sesi Admin telah berakhir. Silakan login kembali dengan Email & Password.", "error");
+                        }
                         done(user);
                     } else {
+                        if (state.role === 'admin') {
+                            window.saveSession(null, null);
+                            showToast("Sesi Admin telah berakhir. Silakan login kembali dengan Email & Password.", "error");
+                        }
                         signInAnonymously(auth)
                             .then((cred) => done(cred.user))
                             .catch((err) => {
@@ -658,6 +672,10 @@
         }
         
         window.softDeleteSiswa = async (id) => {
+            if (!IS_PREVIEW && auth && (!auth.currentUser || auth.currentUser.isAnonymous)) {
+                window.saveSession(null, null);
+                return showToast("Sesi Admin habis. Silakan login ulang dengan Email & Password Admin terlebih dahulu.", "error");
+            }
             const s = state.siswa.find(x => x.id === id);
             const ok = await window.showConfirmModal({
                 title: 'Pindahkan ke Sampah?',
@@ -668,8 +686,15 @@
             if (ok) {
                 try {
                     await saveDoc('siswa', { isDeleted: true, deletedAt: Date.now() }, id);
+                    if (!IS_PREVIEW && s) {
+                        if (s.nisn) { try { await deleteDoc(doc(db, getCollectionPath('settings'), `lock_nisn_${s.nisn}`)); } catch (_) {} }
+                        if (s.nik) { try { await deleteDoc(doc(db, getCollectionPath('settings'), `lock_nik_${s.nik}`)); } catch (_) {} }
+                    }
                     showToast('Data dipindahkan ke Sampah', 'success');
-                } catch(e) { showToast('Gagal: ' + (e?.message || 'Error'), 'error'); }
+                } catch(e) {
+                    const isPerm = e?.code === 'permission-denied' || String(e?.message || '').includes('permissions');
+                    showToast(isPerm ? 'Izin ditolak: Silakan keluar lalu login ulang sebagai Admin (Email & Password).' : ('Gagal: ' + (e?.message || 'Error')), 'error');
+                }
             }
         };
 
@@ -681,6 +706,11 @@
         };
 
         window.deleteDocHandler = async (colName, id) => { 
+            if (!IS_PREVIEW && auth && (!auth.currentUser || auth.currentUser.isAnonymous)) {
+                window.saveSession(null, null);
+                return showToast("Sesi Admin habis. Silakan login ulang dengan Email & Password Admin terlebih dahulu.", "error");
+            }
+            const targetSiswa = colName === 'siswa' ? state.allSiswaRaw.find(x => x.id === id) : null;
             const ok = await window.showConfirmModal({
                 title: 'Hapus Data Permanen?',
                 message: 'Tindakan ini bersifat permanen. Data yang sudah dihapus tidak dapat dikembalikan lagi!',
@@ -688,8 +718,17 @@
                 type: 'danger'
             });
             if(ok) { 
-                try { await deleteDoc(doc(db, getCollectionPath(colName), id)); showToast('Data dihapus permanen', 'success'); } 
-                catch(e) { showToast('Gagal: ' + (e?.message || 'Error'), 'error'); } 
+                try {
+                    await deleteDoc(doc(db, getCollectionPath(colName), id));
+                    if (!IS_PREVIEW && targetSiswa) {
+                        if (targetSiswa.nisn) { try { await deleteDoc(doc(db, getCollectionPath('settings'), `lock_nisn_${targetSiswa.nisn}`)); } catch (_) {} }
+                        if (targetSiswa.nik) { try { await deleteDoc(doc(db, getCollectionPath('settings'), `lock_nik_${targetSiswa.nik}`)); } catch (_) {} }
+                    }
+                    showToast('Data dihapus permanen', 'success');
+                } catch(e) {
+                    const isPerm = e?.code === 'permission-denied' || String(e?.message || '').includes('permissions');
+                    showToast(isPerm ? 'Izin ditolak: Silakan keluar lalu login ulang sebagai Admin (Email & Password).' : ('Gagal: ' + (e?.message || 'Error')), 'error');
+                } 
             } 
         };
 
@@ -1350,12 +1389,19 @@
             const input = document.getElementById('loginPassword');
             const icon = document.getElementById('eyeIcon');
             if (!input || !icon) return;
-            if (input.type === 'password') { input.type = 'text'; icon.classList.replace('ph-eye', 'ph-eye-slash'); }
-            else { input.type = 'password'; icon.classList.replace('ph-eye-slash', 'ph-eye'); }
+            if (input.type === 'password') {
+                input.type = 'text';
+                icon.classList.replace('ph-eye', 'ph-eye-slash');
+            } else {
+                input.type = 'password';
+                icon.classList.replace('ph-eye-slash', 'ph-eye');
+            }
         };
+        let isSubmittingRegistration = false;
 
         window.handleRegisterBaru = async (e) => {
             e.preventDefault();
+            if (isSubmittingRegistration) return;
             const formElement = e.target; const btnSubmit = document.getElementById('btnSubmitFormBaru');
             const toUpper = (str) => str ? str.replace(/\s+/g, ' ').trim().toUpperCase() : '';
             const cleanDigits = (str) => str ? String(str).replace(/\D/g, '') : '';
@@ -1416,6 +1462,7 @@
             const activeGelombang = state.gelombang.find(g => g.isActive);
             if (!activeGelombang) return showToast("Tidak ada gelombang aktif!", "error");
 
+            isSubmittingRegistration = true;
             btnSubmit.disabled = true; btnSubmit.innerHTML = "Memproses...";
 
             try {
@@ -1428,14 +1475,22 @@
                         if (!d.data().isDeleted) duplicateSiswa = d.data();
                     });
                     if (duplicateSiswa) {
-                        btnSubmit.disabled = false; btnSubmit.innerHTML = "Kirim Formulir Pendaftaran";
-                        return showToast(`Data Kembar! NISN terdaftar di No: ${duplicateSiswa.noPendaftaran}`, "error");
+                        return showToast(`Data Kembar! NISN sudah terdaftar di No: ${duplicateSiswa.noPendaftaran}`, "error");
+                    }
+
+                    const nikQuery = query(collection(db, getCollectionPath('siswa')), where('nik', '==', nik));
+                    const nikSnap = await getDocs(nikQuery);
+                    let duplicateNikSiswa = null;
+                    nikSnap.forEach(d => {
+                        if (!d.data().isDeleted) duplicateNikSiswa = d.data();
+                    });
+                    if (duplicateNikSiswa) {
+                        return showToast(`Data Kembar! NIK sudah terdaftar di No: ${duplicateNikSiswa.noPendaftaran}`, "error");
                     }
                 } else {
-                    const exists = state.siswa.find(s => s.nisn === nisn);
+                    const exists = state.siswa.find(s => !s.isDeleted && (s.nisn === nisn || s.nik === nik));
                     if (exists) {
-                        btnSubmit.disabled = false; btnSubmit.innerHTML = "Kirim Formulir Pendaftaran";
-                        return showToast(`Data Kembar! NISN terdaftar di No: ${exists.noPendaftaran}`, "error");
+                        return showToast(`Data Kembar! NISN/NIK terdaftar di No: ${exists.noPendaftaran}`, "error");
                     }
                 }
 
@@ -1460,6 +1515,8 @@
                     state.allSiswaRaw.push(finalSiswa);
                 } else {
                     const counterRef = doc(db, getCollectionPath('settings'), 'counter_pendaftaran');
+                    const lockNisnRef = doc(db, getCollectionPath('settings'), `lock_nisn_${nisn}`);
+                    const lockNikRef = doc(db, getCollectionPath('settings'), `lock_nik_${nik}`);
                     const startBase = parseInt(activeGelombang.startId) || 1000;
 
                     let isNumberGuaranteedUnique = false;
@@ -1468,6 +1525,18 @@
                     while (!isNumberGuaranteedUnique) {
                         await runTransaction(db, async (transaction) => {
                             const counterDoc = await transaction.get(counterRef);
+                            const lockNisnSnap = await transaction.get(lockNisnRef);
+                            const lockNikSnap = await transaction.get(lockNikRef);
+
+                            if (lockNisnSnap.exists()) {
+                                const exNo = lockNisnSnap.data()?.noPendaftaran || '';
+                                throw new Error(`DUPLICATE_STUDENT:${exNo}`);
+                            }
+                            if (lockNikSnap.exists()) {
+                                const exNo = lockNikSnap.data()?.noPendaftaran || '';
+                                throw new Error(`DUPLICATE_STUDENT:${exNo}`);
+                            }
+
                             const existingNums = state.allSiswaRaw.map(s => parseInt(s.noPendaftaran)).filter(n => !isNaN(n));
                             const maxLocal = existingNums.length > 0 ? Math.max(...existingNums) : 0;
                             
@@ -1496,6 +1565,8 @@
 
                             transaction.set(counterRef, { lastNo: candidateNum }, { merge: true });
                             transaction.set(lockDocRef, { siswaId: finalSiswa.id, nisn: finalSiswa.nisn, lockedAt: Date.now() });
+                            transaction.set(lockNisnRef, { siswaId: finalSiswa.id, noPendaftaran, nisn, lockedAt: Date.now() });
+                            transaction.set(lockNikRef, { siswaId: finalSiswa.id, noPendaftaran, nik, lockedAt: Date.now() });
                             transaction.set(candidateDocRef, finalSiswa);
                             safetyFloor = candidateNum;
                         });
@@ -1526,8 +1597,15 @@
                 if (j2El) Array.from(j2El.options).forEach(opt => opt.disabled = false);
                 showSuccessRegistration(finalSiswa);
             } catch (error) { 
-                showToast("Pendaftaran gagal, silakan klik Kirim sekali lagi: " + (error?.message || 'Error'), "error"); 
+                const errMsg = String(error?.message || '');
+                if (errMsg.startsWith('DUPLICATE_STUDENT:')) {
+                    const existingNo = errMsg.split(':')[1] || '';
+                    showToast(`Data Kembar! NISN/NIK Anda sudah terdaftar${existingNo ? ' di No: ' + existingNo : ''}. Gunakan menu "Lupa Nomor Pendaftaran? Cek via NISN".`, "error");
+                } else {
+                    showToast("Pendaftaran gagal, silakan klik Kirim sekali lagi: " + (errMsg || 'Error'), "error"); 
+                }
             } finally { 
+                isSubmittingRegistration = false;
                 btnSubmit.disabled = false; btnSubmit.innerHTML = "Kirim Formulir Pendaftaran"; 
             }
         };
@@ -2126,11 +2204,15 @@
                 const filteredSiswa = state.siswa.filter(x => (String(x.noPendaftaran || '').toLowerCase().includes(s) || String(x.name || '').toLowerCase().includes(s)) && (!jf || x.jurusan1 === jf) && (!gf || x.gelombangId === gf || (gf === 'null' && !x.gelombangId)) && (!gen || x.jk === gen)).sort((a, b) => (parseInt(a.noPendaftaran) || 0) - (parseInt(b.noPendaftaran) || 0));
 
                 const numCountMap = {};
+                const nisnCountMap = {};
                 state.siswa.forEach(item => {
                     const no = String(item.noPendaftaran || '').trim();
                     if (no) numCountMap[no] = (numCountMap[no] || 0) + 1;
+                    const nsn = String(item.nisn || '').trim();
+                    if (nsn) nisnCountMap[nsn] = (nisnCountMap[nsn] || 0) + 1;
                 });
                 const duplicateNos = Object.keys(numCountMap).filter(no => numCountMap[no] > 1);
+                const duplicateNisns = Object.keys(nisnCountMap).filter(nsn => nisnCountMap[nsn] > 1);
 
                 return `
                     <div class="flex flex-col sm:flex-row justify-between sm:items-center mb-6 gap-4">
@@ -2140,6 +2222,11 @@
                                 <button onclick="window.fixDuplicateNumbers()" class="bg-amber-500 hover:bg-amber-600 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-black shadow-lg shadow-amber-500/25 transition-all active:scale-95 flex items-center gap-2 animate-pulse">
                                     <i class="ph-bold ph-magic-wand text-lg"></i> Perbaiki Nomor Ganda (${escHtml(duplicateNos.join(', '))})
                                 </button>
+                            ` : ''}
+                            ${duplicateNisns.length > 0 ? `
+                                <span class="bg-rose-500/15 text-rose-400 border border-rose-500/30 px-3.5 py-2.5 rounded-xl text-xs font-bold flex items-center gap-1.5">
+                                    <i class="ph-bold ph-warning-circle text-base"></i> ${duplicateNisns.length} Siswa Terdaftar Ganda
+                                </span>
                             ` : ''}
                             <button onclick="exportCSV('siswa')" class="bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95 flex items-center gap-2"><i class="ph ph-download-simple text-lg"></i> Export CSV</button>
                             <input type="file" id="importSiswa" class="hidden" accept=".csv" onchange="importCSV(event, 'siswa')">
@@ -2159,11 +2246,16 @@
                             <table class="w-full text-left text-xs sm:text-sm whitespace-nowrap">
                                 <thead class="bg-gray-900 border-b border-gray-800 text-gray-400"><tr><th class="p-3.5 sm:p-4 font-semibold">No</th><th class="p-3.5 sm:p-4 font-semibold">No Daftar</th><th class="p-3.5 sm:p-4 font-semibold">Nama Siswa</th><th class="p-3.5 sm:p-4 font-semibold">Gender</th><th class="p-3.5 sm:p-4 font-semibold">Jurusan</th><th class="p-3.5 sm:p-4 font-semibold">Status Gelombang</th><th class="p-3.5 sm:p-4 font-semibold text-center">Aksi</th></tr></thead>
                                 <tbody class="divide-y divide-gray-800">
-                                    ${filteredSiswa.map((s, idx) => `
-                                        <tr class="hover:bg-gray-800/50 transition-colors">
+                                    ${filteredSiswa.map((s, idx) => {
+                                        const isDupNisn = s.nisn && nisnCountMap[String(s.nisn).trim()] > 1;
+                                        return `
+                                        <tr class="hover:bg-gray-800/50 transition-colors ${isDupNisn ? 'bg-rose-500/5' : ''}">
                                             <td class="p-3.5 sm:p-4 text-gray-500 font-medium">${idx + 1}</td>
                                             <td class="p-3.5 sm:p-4 font-mono font-bold text-gray-300">${escHtml(s.noPendaftaran)}</td>
-                                            <td class="p-3.5 sm:p-4 font-bold text-white">${escHtml(s.name || '-')}</td>
+                                            <td class="p-3.5 sm:p-4 font-bold text-white">
+                                                ${escHtml(s.name || '-')}
+                                                ${isDupNisn ? `<span class="ml-2 text-[10px] font-black uppercase px-2 py-0.5 rounded bg-rose-500/20 text-rose-400 border border-rose-500/30">Data Kembar</span>` : ''}
+                                            </td>
                                             <td class="p-3.5 sm:p-4 text-gray-400">${escHtml(s.jk||'-')}</td>
                                             <td class="p-3.5 sm:p-4 text-gray-300">${escHtml(state.jurusan.find(j=>j.id===s.jurusan1)?.name || '-')}</td>
                                             <td class="p-3.5 sm:p-4">${s.gelombangName ? `<span class="bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 px-2.5 py-1 rounded text-xs font-bold uppercase">${escHtml(s.gelombangName)}</span>` : `<span class="text-amber-500/70 text-xs font-bold uppercase border border-amber-500/20 bg-amber-500/10 px-2.5 py-1 rounded">Belum Lunas</span>`}</td>
@@ -2173,7 +2265,8 @@
                                                 <button type="button" onclick="window.softDeleteSiswa('${s.id}')" class="text-red-400 bg-red-500/10 p-2 rounded-lg border border-red-500/20 hover:bg-red-500 hover:text-white transition-colors" title="Pindahkan ke Sampah"><i class="ph ph-trash text-lg"></i></button>
                                             </td>
                                         </tr>
-                                    `).join('')}
+                                    `;
+                                    }).join('')}
                                 </tbody>
                             </table>
                             ${filteredSiswa.length === 0 ? '<div class="p-8 text-center text-gray-500">Tidak ada data ditemukan.</div>' : ''}
@@ -3441,7 +3534,7 @@ service cloud.firestore {
       allow delete: if isAdmin();
     }
     match /settings/{lockDoc} {
-      allow create: if isSignedIn() && lockDoc != 'main' && lockDoc != 'counter_pendaftaran' && lockDoc.matches('lock_[0-9]+') && !exists(/databases/$(database)/documents/settings/$(lockDoc));
+      allow create: if isSignedIn() && lockDoc != 'main' && lockDoc != 'counter_pendaftaran' && (lockDoc.matches('lock_[0-9]+') || lockDoc.matches('lock_nisn_[0-9]+') || lockDoc.matches('lock_nik_[0-9]+')) && !exists(/databases/$(database)/documents/settings/$(lockDoc));
       allow update, delete: if isAdmin();
     }
     match /siswa/{siswaId} {
